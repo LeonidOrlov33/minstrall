@@ -13,7 +13,6 @@ MISTRAL_URL     = "https://api.mistral.ai/v1/chat/completions"
 
 app = FastAPI(title="Mistral Proxy API")
 
-# ==== Модели ====
 class Message(BaseModel):
     role: str
     content: Union[str, List[Dict[str, Any]]]
@@ -31,7 +30,6 @@ class SimpleChat(BaseModel):
     model: str = "mistral-small-latest"
     system: Optional[str] = "Ты полезный ассистент. Отвечай по-русски."
 
-# ==== Проверка авторизации ====
 def check_auth(authorization: Optional[str]):
     if not PROXY_API_KEY:
         return
@@ -41,7 +39,7 @@ def check_auth(authorization: Optional[str]):
     if token != PROXY_API_KEY:
         raise HTTPException(status_code=401, detail="Invalid API key")
 
-# ==== Эндпоинт в стиле OpenAI с исправленным стримингом ====
+# ==== Основной эндпоинт чата ====
 @app.post("/v1/chat/completions")
 async def chat_completions(req: ChatRequest, authorization: Optional[str] = Header(None)):
     check_auth(authorization)
@@ -49,6 +47,11 @@ async def chat_completions(req: ChatRequest, authorization: Optional[str] = Head
         raise HTTPException(status_code=500, detail="MISTRAL_API_KEY not set")
 
     payload = req.model_dump(exclude_none=True)
+    
+    # Защита: если harness передает левую модель, принудительно меняем на Mistral
+    if "deepseek" in payload.get("model", "").lower() or not payload.get("model"):
+        payload["model"] = "mistral-small-latest"
+
     headers = {
         "Authorization": f"Bearer {MISTRAL_API_KEY}",
         "Content-Type": "application/json",
@@ -56,40 +59,58 @@ async def chat_completions(req: ChatRequest, authorization: Optional[str] = Head
 
     if req.stream:
         async def stream_generator():
+            saw_finish_reason = False
             async with httpx.AsyncClient(timeout=120) as client:
                 try:
                     async with client.stream("POST", MISTRAL_URL, json=payload, headers=headers) as r:
-                        r.raise_for_status()
+                        if r.status_code != 200:
+                            error_body = await r.aread()
+                            err_chunk = {
+                                "id": "chatcmpl-error", "object": "chat.completion.chunk", "created": 1677610602, "model": payload["model"],
+                                "choices": [{"index": 0, "delta": {"content": f"Ошибка API Mistral: {error_body.decode()}"}, "finish_reason": "stop"}]
+                            }
+                            yield f"data: {json.dumps(err_chunk)}\n\n"
+                            yield "data: [DONE]\n\n"
+                            return
+
                         async for line in r.aiter_lines():
                             if line.startswith("data: "):
                                 data_str = line[len("data: "):]
                                 if data_str == "[DONE]":
-                                    yield "data: [DONE]\n\n"
                                     break
                                 try:
                                     chunk = json.loads(data_str)
-                                    # Гарантируем наличие finish_reason в каждом чанке (null для промежуточных)
                                     for choice in chunk.get("choices", []):
-                                        if "finish_reason" not in choice:
+                                        if choice.get("finish_reason") is not None:
+                                            saw_finish_reason = True
+                                        elif "finish_reason" not in choice:
                                             choice["finish_reason"] = None
                                     yield f"data: {json.dumps(chunk)}\n\n"
                                 except json.JSONDecodeError:
-                                    yield f"data: {data_str}\n\n"
-                except httpx.HTTPStatusError as e:
-                    # Прокидываем ошибку от Mistral, чтобы клиент её увидел
-                    error_detail = await e.response.aread()
-                    yield f"data: {json.dumps({'error': error_detail.decode()})}\n\n"
+                                    pass
+                    
+                    if not saw_finish_reason:
+                        final_chunk = {
+                            "id": f"chatcmpl-{os.urandom(12).hex()}", "object": "chat.completion.chunk", "created": 1677610602, "model": payload["model"],
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                        }
+                        yield f"data: {json.dumps(final_chunk)}\n\n"
+                    yield "data: [DONE]\n\n"
                 except Exception as e:
-                    yield f"data: {json.dumps({'error': str(e)})}\n\n"
+                    err_chunk = {
+                        "id": "chatcmpl-error", "object": "chat.completion.chunk", "created": 1677610602, "model": payload.get("model", "mistral-small-latest"),
+                        "choices": [{"index": 0, "delta": {"content": f"Ошибка прокси: {str(e)}"}, "finish_reason": "stop"}]
+                    }
+                    yield f"data: {json.dumps(err_chunk)}\n\n"
+                    yield "data: [DONE]\n\n"
 
         return StreamingResponse(stream_generator(), media_type="text/event-stream")
 
-    # Не-стриминговый режим (без изменений)
     async with httpx.AsyncClient(timeout=120) as client:
         r = await client.post(MISTRAL_URL, json=payload, headers=headers)
         return JSONResponse(content=r.json(), status_code=r.status_code)
 
-# ==== Простой эндпоинт и список моделей (без изменений) ====
+# ==== Простой эндпоинт ====
 @app.post("/chat")
 async def simple_chat(req: SimpleChat, authorization: Optional[str] = Header(None)):
     check_auth(authorization)
@@ -110,19 +131,30 @@ async def simple_chat(req: SimpleChat, authorization: Optional[str] = Header(Non
         answer = data
     return {"answer": answer, "raw": data}
 
-@app.get("/v1/models")
+# ==== Эндпоинты для получения списка моделей (со всех возможных путей) ====
+AVAILABLE_MODELS = {
+    "object": "list",
+    "data": [
+        {"id": "mistral-small-latest", "object": "model", "created": 1677610602, "owned_by": "mistralai"},
+        {"id": "mistral-medium-latest", "object": "model", "created": 1677610602, "owned_by": "mistralai"},
+        {"id": "mistral-large-latest", "object": "model", "created": 1677610602, "owned_by": "mistralai"},
+        {"id": "open-mistral-nemo", "object": "model", "created": 1677610602, "owned_by": "mistralai"}
+    ]
+}
+
 @app.get("/models")
+@app.get("/v1/models")
+@app.get("/model")
+@app.get("/v1/model")
 async def list_models():
-    return {
-        "object": "list",
-        "data": [
-            {"id": "mistral-small-latest", "object": "model", "created": 1677610602, "owned_by": "mistralai"},
-            {"id": "mistral-medium-latest", "object": "model", "created": 1677610602, "owned_by": "mistralai"},
-            {"id": "mistral-large-latest", "object": "model", "created": 1677610602, "owned_by": "mistralai"},
-            {"id": "open-mistral-nemo", "object": "model", "created": 1677610602, "owned_by": "mistralai"}
-        ]
-    }
+    return AVAILABLE_MODELS
+
+# Получение информации о конкретной модели (например, /v1/models/mistral-small-latest)
+@app.get("/models/{model_id}")
+@app.get("/v1/models/{model_id}")
+async def get_model(model_id: str):
+    return {"id": model_id, "object": "model", "created": 1677610602, "owned_by": "mistralai"}
 
 @app.get("/")
 async def root():
-    return {"status": "ok", "service": "Mistral Proxy", "endpoints": ["/v1/chat/completions", "/chat", "/docs"]}
+    return {"status": "ok", "service": "Mistral Proxy"}
